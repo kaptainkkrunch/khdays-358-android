@@ -1,0 +1,345 @@
+diff --git a/docs/RENDERING.md b/docs/RENDERING.md
+index b5e1095..8843e43 100644
+--- a/docs/RENDERING.md
++++ b/docs/RENDERING.md
+@@ -184,7 +184,10 @@ between the two). A model drawn more than once in a list (the field's prizes,
+ the enemies) is matched to its nearest drawing in the older list, nearest pairs
+ first, not to the one of its place in the order, which changes as one comes or
+ goes (the prizes flew between each other). What moved more than an eighth of
+-the view -- a model's drawing, or a polygon outside a model (an effect's piece
++the view both as it was and as the camera's motion between the two lists would
++carry it (a turn of the field camera alone moves the far and the sides of the
++view further than that, and they were drawn at the game's 30 a second under the
++rest) -- a model's drawing, or a polygon outside a model (an effect's piece
+ taken for another of its material) -- and the selection markers (the reticle
+ going from one target to the next) are drawn where the newer list has them. A
+ drawing's place is the middle of its polygons' first vertices before projection,
+diff --git a/port/gfx/g3d_interp.c b/port/gfx/g3d_interp.c
+index 05d365c..cb15992 100644
+--- a/port/gfx/g3d_interp.c
++++ b/port/gfx/g3d_interp.c
+@@ -98,6 +98,66 @@ static int view_place(const KhdaysG3dPreVertex *v, int32_t flags, double *x, dou
+     return 1;
+ }
+ 
++/* The camera's motion from the older list to the newer: what carries a place in the older list's clip
++ * space to where the newer camera has it, had it stood still in the world. */
++typedef struct {
++    int on;                      /* both lists have a camera and a perspective projection */
++    double m[3][3], t1[3], t2[3]; /* camera space, rows: q2 = (q1 - t1) m + t2 */
++    const int32_t *from, *to;    /* the lists' projections */
++} Motion;
++
++static int perspective(const int32_t p[16])
++{
++    return p[0] != 0 && p[5] != 0 && p[11] != 0 && p[15] == 0;
++}
++
++static void camera_motion(Motion *motion, const KhdaysG3dList *older, const KhdaysG3dList *newer)
++{
++    memset(motion, 0, sizeof(*motion));
++    if (older->flushes == 0 || newer->flushes == 0 || !perspective(older->projection) ||
++        !perspective(newer->projection)) {
++        return;
++    }
++    for (int i = 0; i < 3; ++i) {
++        for (int j = 0; j < 3; ++j) {
++            for (int k = 0; k < 3; ++k) {
++                motion->m[i][j] += (older->camera[3 * k + i] / 4096.0) * (newer->camera[3 * k + j] / 4096.0);
++            }
++        }
++        motion->t1[i] = older->camera[9 + i] / 4096.0;
++        motion->t2[i] = newer->camera[9 + i] / 4096.0;
++    }
++    motion->from = older->projection;
++    motion->to = newer->projection;
++    motion->on = 1;
++}
++
++/* `c` (clip_place's, of the older list) as the newer camera has it: x, y and w. The HUD's polygons have a
++ * camera of their own and are left as they are (0). */
++static int carried(const Motion *motion, const double c[4], int32_t flags, double out[4])
++{
++    const double unit = (flags & KHDAYS_G3D_MOD) ? 1.0 : 4096.0; /* a mod's floats, the game's fixed point */
++    const int32_t *p = motion->from, *q = motion->to;
++    double eye[3], moved[3];
++    if (!motion->on || (flags & KHDAYS_G3D_HUD)) {
++        return 0;
++    }
++    eye[2] = c[3] / unit / (p[11] / 4096.0);
++    eye[0] = (c[0] / unit - eye[2] * (p[8] / 4096.0)) / (p[0] / 4096.0);
++    eye[1] = (c[1] / unit - eye[2] * (p[9] / 4096.0)) / (p[5] / 4096.0);
++    for (int j = 0; j < 3; ++j) {
++        moved[j] = motion->t2[j];
++        for (int i = 0; i < 3; ++i) {
++            moved[j] += (eye[i] - motion->t1[i]) * motion->m[i][j];
++        }
++    }
++    out[0] = (moved[0] * (q[0] / 4096.0) + moved[2] * (q[8] / 4096.0)) * unit;
++    out[1] = (moved[1] * (q[5] / 4096.0) + moved[2] * (q[9] / 4096.0)) * unit;
++    out[2] = 0.0; /* the depth is not looked at */
++    out[3] = moved[2] * (q[11] / 4096.0) * unit;
++    return 1;
++}
++
+ /* Whether a polygon's first vertex (clip_place's `c`) counts toward its drawing's place: a mod's
+  * within the margin its pieces are left out past (KHDAYS_G3D_CULL_MARGIN), the same with or without
+  * the pieces left out, so that one coming or going does not move the drawing; the game's always. */
+@@ -118,13 +178,18 @@ static double apart(double ax, double ay, double bx, double by)
+ }
+ #define FAR (0.25 * 0.25)
+ 
+-/* Whether a polygon's first vertex moved far between two lists. */
+-static int moved_far(const KhdaysG3dPreVertex *a, const KhdaysG3dPreVertex *b, int32_t flags)
++/* Whether a polygon's first vertex moved far between two lists, by more than the camera's own motion
++ * explains: a turn of the field camera carries the far and the sides of the view past FAR. */
++static int moved_far(const Motion *motion, const KhdaysG3dPreVertex *a, const KhdaysG3dPreVertex *b, int32_t flags)
+ {
+-    double ax, ay, bx, by;
++    double ax, ay, bx, by, c[4], there[4];
+     if (!view_place(a, flags, &ax, &ay) || !view_place(b, flags, &bx, &by))
+         return 0;
+-    return apart(ax, ay, bx, by) > FAR;
++    if (apart(ax, ay, bx, by) <= FAR)
++        return 0;
++    clip_place(a, flags, c);
++    return !(carried(motion, c, flags, there) && there[3] > 0.0 &&
++             apart(there[0] / there[3], there[1] / there[3], bx, by) <= FAR);
+ }
+ 
+ static int32_t between_fixed(int32_t a, int32_t b, double t)
+@@ -143,6 +208,8 @@ typedef struct KhdaysG3dInterpGroup {
+     int newer;        /* of the newer list */
+     double x, y, w;   /* the sums of the vertices' x, y and w, then the place on the view */
+     int32_t placed;   /* how many vertices the place was taken from */
++    double cx, cy, cw; /* older: the same as the newer camera has it (carried) */
++    int32_t carried;
+     int32_t match;    /* newer: the older drawing it is taken for, -1 none (drawn where the newer has it) */
+     int32_t taken;    /* older: a newer drawing took it */
+     int32_t polygons; /* newer: of its polygons, how many were found in the older list */
+@@ -191,7 +258,7 @@ static int32_t group_for(KhdaysG3dInterp *work, int32_t *count, int32_t from, co
+  * to the older drawing of the same model nearest to it, nearest pairs first, none farther than FAR.
+  * Returns the number of groups, -1 without the memory. */
+ static int32_t match_drawings(KhdaysG3dInterp *work, const KhdaysG3dList *older, const KhdaysG3dList *newer,
+-                              int32_t *older_count)
++                              const Motion *motion, int32_t *older_count)
+ {
+     int32_t count = 0, pairs = 0, pair_room = 0;
+     Pair *pair = NULL;
+@@ -230,6 +297,17 @@ static int32_t match_drawings(KhdaysG3dInterp *work, const KhdaysG3dList *older,
+                 work->groups[g].w += c[3];
+                 ++work->groups[g].placed;
+             }
++            if (list == 0) {
++                double there[4];
++                clip_place(&l->pre_verts[l->pre[i].first], l->pre[i].flags, c);
++                if (carried(motion, c, l->pre[i].flags, there) && there[3] > 0.0 &&
++                    near_view(there, l->pre[i].flags, info->widen)) {
++                    work->groups[g].cx += there[0];
++                    work->groups[g].cy += there[1];
++                    work->groups[g].cw += there[3];
++                    ++work->groups[g].carried;
++                }
++            }
+         }
+         if (list == 0) {
+             *older_count = count;
+@@ -240,6 +318,10 @@ static int32_t match_drawings(KhdaysG3dInterp *work, const KhdaysG3dList *older,
+             work->groups[g].x /= work->groups[g].w;
+             work->groups[g].y /= work->groups[g].w;
+         }
++        if (work->groups[g].carried > 0) {
++            work->groups[g].cx /= work->groups[g].cw;
++            work->groups[g].cy /= work->groups[g].cw;
++        }
+     }
+     /* the pairs of drawings of one model near enough, nearest first; a drawing with no place (behind the
+      * eye) kept with the one of its own order */
+@@ -255,8 +337,16 @@ static int32_t match_drawings(KhdaysG3dInterp *work, const KhdaysG3dList *older,
+                     continue;
+                 }
+                 d = 0.0;
+-            } else if ((d = apart(a->x, a->y, b->x, b->y)) > FAR) {
+-                continue;
++            } else {
++                /* as it was, or as the camera's motion carries it: the nearer */
++                d = apart(a->x, a->y, b->x, b->y);
++                if (b->carried > 0) {
++                    const double turned = apart(a->x, a->y, b->cx, b->cy);
++                    d = turned < d ? turned : d;
++                }
++                if (d > FAR) {
++                    continue;
++                }
+             }
+             if (pairs == pair_room) {
+                 const int32_t room = pair_room > 0 ? pair_room * 2 : 64;
+@@ -336,6 +426,7 @@ int khdays_g3d_interpolate(KhdaysG3dInterp *work, const KhdaysG3dList *older, co
+                            KhdaysG3dList *out)
+ {
+     int32_t size, groups, older_groups = 0;
++    Motion motion;
+     const double t = alpha < 0.0f ? 0.0 : alpha > 1.0f ? 1.0 : (double)alpha;
+     work->matched = 0;
+     work->jumped = 0;
+@@ -374,8 +465,9 @@ int khdays_g3d_interpolate(KhdaysG3dInterp *work, const KhdaysG3dList *older, co
+         work->older_of = grown;
+         work->older_of_capacity = newer->npre;
+     }
++    camera_motion(&motion, older, newer);
+     size = index_older(work, older);
+-    groups = size != 0 ? match_drawings(work, older, newer, &older_groups) : -1;
++    groups = size != 0 ? match_drawings(work, older, newer, &motion, &older_groups) : -1;
+     if (groups < 0) {
+         khdays_g3d_finish(newer, NULL, out);
+         return 0;
+@@ -418,7 +510,7 @@ int khdays_g3d_interpolate(KhdaysG3dInterp *work, const KhdaysG3dList *older, co
+         if (j < 0 || (q = &older->pre[j])->count != p->count) {
+             continue;
+         }
+-        if (g < 0 && moved_far(&older->pre_verts[q->first], &newer->pre_verts[p->first], p->flags)) {
++        if (g < 0 && moved_far(&motion, &older->pre_verts[q->first], &newer->pre_verts[p->first], p->flags)) {
+             ++work->jumped; /* outside a model (an effect's piece): another of its material's, or a cut */
+             work->jumped_mod += (p->flags & KHDAYS_G3D_MOD) != 0;
+             continue;
+diff --git a/port/gfx/g3d_interp.h b/port/gfx/g3d_interp.h
+index 6e964ff..f91e4c7 100644
+--- a/port/gfx/g3d_interp.h
++++ b/port/gfx/g3d_interp.h
+@@ -5,7 +5,7 @@
+  * finished like the game's, so at 1 it is exactly the newer list. A model drawn more than once (the
+  * field's prizes, the enemies) is matched to its nearest drawing in the older list, not its place in
+  * the order (which changes as one comes or goes); a model or polygon that moved more than an eighth of
+- * the view (a cut, a wrong match) and the selection markers (moved from one target to the next) are
++ * the view beyond what the camera's own motion explains (a cut, a wrong match) and the selection markers (moved from one target to the next) are
+  * drawn where the newer list has them. Plain C, no shared state (docs/RENDERING.md, "The 3D"). */
+ #ifndef KHDAYS_GFX_G3D_INTERP_H
+ #define KHDAYS_GFX_G3D_INTERP_H
+diff --git a/port/host/render/gpu_present.c b/port/host/render/gpu_present.c
+index c28f2c5..d666d37 100644
+--- a/port/host/render/gpu_present.c
++++ b/port/host/render/gpu_present.c
+@@ -1689,21 +1689,24 @@ static int camera_step(const KhdaysG3dList *a, const KhdaysG3dList *b, CameraSte
+     return 1;
+ }
+ 
+-/* Whether the camera cut between two lists: it turned more than the field camera can in one game
+- * frame (Ov002_Camera_UpdateFollow caps its turn at 0xa00, 14.06 degrees), or it moved more than 1.0
+- * (normal frames move at most about 0.05, a cutscene's cuts 3.2 or more) other than by turning about
+- * a point in front of it that stays in the middle of the view (the field camera turned around the
+- * player: that point moves no more than 1.0, nearer or aside). */
++/* Whether the camera cut between two lists. A turn about a point in front of it that stays in the middle
++ * of the view (the field camera turned around the player: that point moves no more than 1.0, nearer or
++ * aside) is no cut up to 30 degrees: the game's own turns stop at 0xa00 (14.06 degrees), but the right
++ * stick's and the mouse's go past that with the camera speed raised (300%: 19 degrees a game frame).
++ * Otherwise it is a cut past 14.06 degrees, or moved more than 1.0 (normal frames move at most about
++ * 0.05, a cutscene's cuts 3.2 or more). */
+ static int camera_cut(const KhdaysG3dList *a, const KhdaysG3dList *b)
+ {
+     CameraStep step;
++    int about_player;
+     if (!camera_step(a, b, &step)) {
+         return 0;
+     }
++    about_player = step.pivot > 0.0 && step.drift <= 1.0 && fabs(step.depth - step.pivot) <= 1.0;
+     if (step.cosine < cos(14.0625 * 3.14159265358979 / 180.0)) {
+-        return 1;
++        return !about_player || step.cosine < cos(30.0 * 3.14159265358979 / 180.0);
+     }
+-    return step.moved > 1.0 && !(step.pivot > 0.0 && step.drift <= 1.0 && fabs(step.depth - step.pivot) <= 1.0);
++    return step.moved > 1.0 && !about_player;
+ }
+ 
+ /* The smooth pace without VSync: while the screen's lock holds (clock.h: the game's VBlanks a few ms
+diff --git a/port/tests/g3d_interp_test.c b/port/tests/g3d_interp_test.c
+index c0f6df9..4bdc2e3 100644
+--- a/port/tests/g3d_interp_test.c
++++ b/port/tests/g3d_interp_test.c
+@@ -4,7 +4,9 @@
+  *   ctest --test-dir build/port/obj-x64 -R khdays-g3d-interp --output-on-failure */
+ #include "../gfx/g3d_interp.h"
+ 
++#include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ static int failures;
+@@ -93,12 +95,77 @@ static int near(double a, double b)
+     return a - b < 0.01 && b - a < 0.01;
+ }
+ 
++/* The field camera turned `degrees` about the player, `radius` in front of it: its matrices into `l`, and
++ * each point given in the world (the player at the origin) as the vertex the game would send. */
++static void orbit(Lists *l, double degrees, double radius)
++{
++    const double a = degrees * 3.14159265358979323846 / 180.0;
++    l->list.flushes = 1;
++    l->list.projection[0] = (int32_t)(1.8 * ONE);
++    l->list.projection[5] = (int32_t)(2.4 * ONE);
++    l->list.projection[11] = -ONE;
++    l->list.camera[0] = l->list.camera[8] = (int32_t)llround(cos(a) * ONE);
++    l->list.camera[2] = (int32_t)llround(sin(a) * ONE);
++    l->list.camera[6] = -l->list.camera[2];
++    l->list.camera[4] = ONE;
++    l->list.camera[11] = (int32_t)(-radius * ONE);
++}
++
++static void world_square(Lists *l, double x, double z, uint64_t draw, uint32_t occurrence, uint32_t ordinal)
++{
++    square(l, 0.0, 0, draw, occurrence, ordinal, 0);
++    for (int k = 0; k < 4; ++k) {
++        int32_t *v = l->verts[l->pre[l->list.npre - 1].first + k].word;
++        const double wx = x + ((k & 1) ? 0.1 : -0.1), wy = (k & 2) ? 0.1 : -0.1;
++        const int32_t *c = l->list.camera;
++        const double ex = (wx * c[0] + z * c[6]) / ONE, ez = (wx * c[2] + z * c[8] + c[11]) / ONE;
++        v[0] = (int32_t)llround(ex * 1.8 * ONE);
++        v[1] = (int32_t)llround(wy * 2.4 * ONE);
++        v[3] = (int32_t)llround(-ez * ONE);
++    }
++}
++
++/* A turn of the field camera at full stick (6.3 degrees a game frame at 100%, more with the camera speed
++ * raised) carries what is far off or beside the view more than an eighth of it: still the camera's motion,
++ * so all of it is drawn between. */
++static void camera_turning(double degrees)
++{
++    static Lists older, newer;
++    KhdaysG3dInterp work;
++    KhdaysG3dList out;
++    memset(&work, 0, sizeof(work));
++    memset(&out, 0, sizeof(out));
++    begin(&older);
++    begin(&newer);
++    orbit(&older, 0.0, 5.0);
++    orbit(&newer, degrees, 5.0);
++    for (int n = 0; n < 2; ++n) {
++        Lists *l = n ? &newer : &older;
++        world_square(l, 3.0, -20.0, 0x5000, 0, 0); /* a far wall of the room */
++        world_square(l, 6.0, -12.0, 0x6000, 0, 0); /* a model beside the view */
++        world_square(l, -4.0, -18.0, 0, 0, 7);     /* a polygon outside a model */
++        world_square(l, n ? 8.0 : -8.0, -16.0, 0, 0, 8); /* one that jumped by itself */
++    }
++    CHECK(khdays_g3d_interpolate(&work, &older.list, &newer.list, 0.5f, &out));
++    CHECK(work.matched == 3);
++    CHECK(work.jumped == 1); /* the camera does not explain that one */
++    for (int i = 0; i < 3; ++i) {
++        const int32_t *a = older.verts[older.pre[i].first].word, *b = newer.verts[newer.pre[i].first].word;
++        CHECK(abs(work.verts[newer.pre[i].first].word[0] - (a[0] + b[0]) / 2) <= 1);
++    }
++    khdays_g3d_list_free(&out);
++    khdays_g3d_interp_free(&work);
++}
++
+ int main(void)
+ {
+     static Lists older, newer;
+     KhdaysG3dInterp work;
+     KhdaysG3dList out;
+     int32_t s;
++    camera_turning(6.3);
++    camera_turning(14.0);
++    camera_turning(19.0);
+     memset(&work, 0, sizeof(work));
+     memset(&out, 0, sizeof(out));
+     begin(&older);
